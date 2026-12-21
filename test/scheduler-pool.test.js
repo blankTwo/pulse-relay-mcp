@@ -2112,3 +2112,71 @@ test('Implicit session self-heals after server restart and survives history comp
     'ephemeral_after_restart',
   );
 });
+
+test('hot_session sends only delta messages when prefix matches and falls back to full history on compaction', async (t) => {
+  const { scheduler } = makeScheduler(t);
+  const workerId = { openaiSession: 'w-delta-1', windowId: 'win-delta-1' };
+  const sessionId = 'sess-delta-1';
+
+  // Turn 1: warm/cold start receives full messages
+  const turn1Messages = [
+    { role: 'system', content: 'You are concise.' },
+    { role: 'user', content: 'Remember secret code 8848.' },
+  ];
+  const turn1Promise = scheduler.submit({
+    sessionId,
+    model: 'gpt-6.2-astra-low',
+    messages: turn1Messages,
+  });
+  await new Promise((r) => setImmediate(r));
+  const task1 = scheduler.listWork().find((i) => i.kind === 'task');
+  const claim1 = scheduler.claimWork({ taskId: task1.taskId, executionModel: 'gpt-6.2-astra', reasoningEffort: 'low' }, workerId);
+  assert.equal(claim1.messages.length, 2);
+  scheduler.deliverWork({ taskId: task1.taskId, text: 'Noted: 8848.' }, workerId);
+  await turn1Promise;
+
+  // Worker re-enters standby on same session (hot_session)
+  const wait2 = scheduler.waitForWork({ agentName: 'pr_delta', executionModel: 'gpt-6.2-astra', reasoningEffort: 'low', idleCount: 0 }, workerId);
+  await new Promise((r) => setImmediate(r));
+
+  // Turn 2: full client history [system, user1, assistant1, user2] -> worker only gets [user2]
+  const turn2Messages = [
+    ...turn1Messages,
+    { role: 'assistant', content: 'Noted: 8848.' },
+    { role: 'user', content: 'What was the code?' },
+  ];
+  const turn2Promise = scheduler.submit({
+    sessionId,
+    model: 'gpt-6.2-astra-low',
+    messages: turn2Messages,
+  });
+  const work2 = await wait2;
+  assert.equal(work2.action, 'execute');
+  assert.deepEqual(work2.messages, [{ role: 'user', content: 'What was the code?' }]);
+  assert.match(work2.instruction, /Continuation on the same session: the previous 3 message\(s\)/);
+  scheduler.deliverWork({ taskId: work2.taskId, text: '8848.' }, workerId);
+  await turn2Promise;
+
+  // Worker re-enters standby for Turn 3
+  const wait3 = scheduler.waitForWork({ agentName: 'pr_delta', executionModel: 'gpt-6.2-astra', reasoningEffort: 'low', idleCount: 0 }, workerId);
+  await new Promise((r) => setImmediate(r));
+
+  // Turn 3: client compacted/altered earlier history -> prefix mismatch -> full messages sent safely
+  const compactedTurn3 = [
+    { role: 'system', content: 'You are concise.' },
+    { role: 'user', content: '[Compacted summary: secret code is 8848]' },
+    { role: 'assistant', content: 'Understood.' },
+    { role: 'user', content: 'Repeat the code.' },
+  ];
+  const turn3Promise = scheduler.submit({
+    sessionId,
+    model: 'gpt-6.2-astra-low',
+    messages: compactedTurn3,
+  });
+  const work3 = await wait3;
+  assert.equal(work3.action, 'execute');
+  assert.equal(work3.messages.length, 4);
+  assert.doesNotMatch(work3.instruction, /Continuation on the same session/);
+  scheduler.deliverWork({ taskId: work3.taskId, text: '8848' }, workerId);
+  await turn3Promise;
+});

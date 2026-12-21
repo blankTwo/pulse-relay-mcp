@@ -74,6 +74,15 @@ export const MODELS = Object.freeze([
 ]);
 
 const FEATURED_ALIAS_IDS = Object.freeze([
+  'gpt-6.2-astra-low',
+  'gpt-6.2-astra-medium',
+  'gpt-6.2-astra-high',
+  'gpt-6.2-astra-xhigh',
+  'gpt-6.2-astra-max',
+  'gpt-6.2-astra-ultra',
+  'gpt-6.2-sol-ultra',
+  'gpt-6.1-terra-ultra',
+  'gpt-6-sol-ultra',
   'gpt-6.3-astra-low',
   'gpt-6.3-astra-medium',
   'gpt-6.3-astra-high',
@@ -81,10 +90,6 @@ const FEATURED_ALIAS_IDS = Object.freeze([
   'gpt-6.3-astra-max',
   'gpt-6.3-astra-ultra',
   'gpt-6.3-astra-persistent',
-  'gpt-6.2-sol-ultra',
-  'gpt-6.2-astra-ultra',
-  'gpt-6.1-terra-ultra',
-  'gpt-6-sol-ultra',
 ]);
 
 function normalizeRawEffort(effort) {

@@ -177,6 +177,32 @@ function resolveToolName(rawName, allowedNames) {
   throw makeError(`Unknown local tool: ${trimmed}`, 400);
 }
 
+function hashMessageForDelta(msg) {
+  if (!msg || typeof msg !== 'object') return sha256('null');
+  const images = Array.isArray(msg.images)
+    ? msg.images.map((img) => `${img?.mimeType || ''}:${typeof img?.data === 'string' ? img.data.length : 0}:${sha256(String(img?.data || ''))}`)
+    : [];
+  return sha256(
+    JSON.stringify({
+      role: msg.role ?? '',
+      content: msg.content ?? '',
+      name: msg.name ?? null,
+      tool_call_id: msg.tool_call_id ?? null,
+      tool_calls: msg.tool_calls ?? null,
+      images,
+    }),
+  );
+}
+
+function messagePlainText(msg) {
+  const c = msg?.content;
+  if (typeof c === 'string') return c.trim();
+  if (Array.isArray(c)) {
+    return c.map((p) => (typeof p === 'string' ? p : p?.text ?? '')).join('').trim();
+  }
+  return '';
+}
+
 function extractPromptPreview(messages, maxLen = 160) {
   if (!Array.isArray(messages)) return null;
   const textOfMsg = (m) => {
@@ -251,6 +277,8 @@ export class PulseScheduler {
     this.lastUserActivityAt = Date.now();
     /** @type {Map<string, string>} implicit (model,firstUser,firstAssistant) fingerprint -> sessionId */
     this.implicitSessions = new Map();
+    /** @type {Map<string, { hashes: string[], lastAssistantText: string }>} (workerHash\0sessionHash) -> last completed prefix */
+    this.workerSessionProgress = new Map();
     this._closed = false;
     this.warmPoolTargets = this.#resolveWarmPoolTargets();
 
@@ -574,6 +602,63 @@ export class PulseScheduler {
     timer.unref?.();
   }
 
+  #rememberWorkerSessionProgress(workerHash, sessionHash, messageHashes, assistantText) {
+    if (!workerHash || !sessionHash || !Array.isArray(messageHashes) || messageHashes.length === 0) return;
+    const key = `${workerHash}\0${sessionHash}`;
+    this.workerSessionProgress.delete(key);
+    this.workerSessionProgress.set(key, {
+      hashes: messageHashes,
+      lastAssistantText: typeof assistantText === 'string' ? assistantText.trim() : '',
+    });
+    while (this.workerSessionProgress.size > 500) {
+      const oldest = this.workerSessionProgress.keys().next().value;
+      if (oldest === undefined) break;
+      this.workerSessionProgress.delete(oldest);
+    }
+  }
+
+  #selectOutboundMessages(task, workerHash, mode) {
+    const allMessages = Array.isArray(task.messages) ? task.messages : [];
+    const currentHashes = allMessages.map(hashMessageForDelta);
+    task.messageHashes = currentHashes;
+
+    let outboundMessages = allMessages;
+    let deltaSkipped = 0;
+
+    if (mode === 'hot_session' && currentHashes.length > 0 && workerHash && task.sessionHash) {
+      const prev = this.workerSessionProgress.get(`${workerHash}\0${task.sessionHash}`);
+      if (prev && prev.hashes.length > 0 && currentHashes.length > prev.hashes.length) {
+        let prefixMatches = true;
+        for (let i = 0; i < prev.hashes.length; i += 1) {
+          if (currentHashes[i] !== prev.hashes[i]) {
+            prefixMatches = false;
+            break;
+          }
+        }
+        if (prefixMatches) {
+          let sliceStart = prev.hashes.length;
+          // If the next message is simply the echoed assistant reply this worker just delivered, skip it too
+          const nextMsg = allMessages[sliceStart];
+          if (
+            sliceStart + 1 < allMessages.length &&
+            nextMsg?.role === 'assistant' &&
+            !(Array.isArray(nextMsg.tool_calls) && nextMsg.tool_calls.length > 0) &&
+            prev.lastAssistantText &&
+            messagePlainText(nextMsg) === prev.lastAssistantText
+          ) {
+            sliceStart += 1;
+          }
+          outboundMessages = allMessages.slice(sliceStart);
+          deltaSkipped = sliceStart;
+        }
+      }
+    }
+
+    task.outboundMessages = outboundMessages;
+    task.deltaSkipped = deltaSkipped;
+    return { outboundMessages, deltaSkipped };
+  }
+
   #assignTaskToWorker(task, { workerHash, agentName, executionModel, reasoningEffort, mode }) {
     this.#removeFromPendingQueue(task.taskId);
     if (task.claimTimer) {
@@ -605,15 +690,22 @@ export class PulseScheduler {
       agentName: task.agentName,
     });
 
-    const turnImages = collectTurnImages(task.messages);
+    const { outboundMessages, deltaSkipped } = this.#selectOutboundMessages(task, workerHash, mode);
+    const turnImages = collectTurnImages(outboundMessages);
+    const baseInstruction = buildInstruction(task);
+    const instruction =
+      deltaSkipped > 0
+        ? `Continuation on the same session: the previous ${deltaSkipped} message(s) are already in your conversation history; only the new message(s) since your last reply are included below.\n${baseInstruction}`
+        : baseInstruction;
+
     return {
       action: 'execute',
       taskId: task.taskId,
-      messages: stripImagesFromMessages(task.messages),
+      messages: stripImagesFromMessages(outboundMessages),
       localTools: task.tools,
       toolChoice: task.toolChoice,
       stream: task.stream,
-      instruction: buildInstruction(task),
+      instruction,
       ...(turnImages.length > 0 ? { _mcpImages: turnImages } : {}),
     };
   }
@@ -1444,14 +1536,20 @@ export class PulseScheduler {
 
     if (task.status === 'claimed' || task.status === 'waiting_tool') {
       if (task.workerHash === id.workerHash) {
-        const turnImages = collectTurnImages(task.messages);
+        const outboundMessages = task.outboundMessages ?? task.messages;
+        const turnImages = collectTurnImages(outboundMessages);
+        const baseInstruction = buildInstruction(task);
+        const instruction =
+          task.deltaSkipped > 0
+            ? `Continuation on the same session: the previous ${task.deltaSkipped} message(s) are already in your conversation history; only the new message(s) since your last reply are included below.\n${baseInstruction}`
+            : baseInstruction;
         return {
           taskId: task.taskId,
-          messages: stripImagesFromMessages(task.messages),
+          messages: stripImagesFromMessages(outboundMessages),
           localTools: task.tools,
           toolChoice: task.toolChoice,
           stream: task.stream,
-          instruction: buildInstruction(task),
+          instruction,
           ...(turnImages.length > 0 ? { _mcpImages: turnImages } : {}),
         };
       }
@@ -1989,6 +2087,7 @@ export class PulseScheduler {
     });
 
     task.status = 'completed';
+    this.#rememberWorkerSessionProgress(task.workerHash, task.sessionHash, task.messageHashes, finalContent);
     this.#clearTaskTimers(task);
 
     const touchedBatches = new Set();
